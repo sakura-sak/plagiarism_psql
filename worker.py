@@ -8,7 +8,6 @@ import threading
 import time
 import uuid
 import warnings
-from collections import Counter
 from typing import Dict, List, Optional
 
 import urllib3
@@ -54,17 +53,18 @@ from qdrant_client.models import (
     VectorParams,
 )
 from sentence_transformers import SentenceTransformer
-from transformers import AutoModelForCausalLM, AutoTokenizer
 
 # Стоп-слова и каскадная классификация заимствований — в cascade.py
 # (единственный источник истины по типам exact/paraphrase/semantic).
-from ai_scoring import ai_percent_from_scores, format_startup_line, load_ai_config, score_stats
 from comparison_scope import comparison_categories, normalize_category_slug
 from cascade import (
     DEFAULT_PARAPHRASE_THRESHOLD,
-    STOPWORDS as _STOPWORDS,
     classify_match,
+    is_junk_chunk,
+    min_shared_lemmas,
     paraphrase_similarity,
+    pick_earliest_hit,
+    shared_content_count,
 )
 
 
@@ -111,65 +111,46 @@ class AntiPlagiarismWorker:
         if self.device == "cpu":
             torch.set_num_threads(_cpu_threads)
 
-        # Модель эмбеддингов для семантического поиска заимствований.
-        # По умолчанию BAAI/bge-m3: мультиязычная (вкл. русский), контекст до 8192
-        # токенов, 1024 dim. Prefix-free — не требует "query:"/"passage:" (в отличие
-        # от e5-моделей). Меняется через env без правки кода.
-        self.embedding_model_name = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3").strip()
+        # Семантика: deepvk/USER2-base, 768 измерений. При записи в базу — search_document,
+        # при поиске — search_query. Порог косинуса подбирается отдельно от bge-m3.
+        self.embedding_model_name = os.getenv("EMBEDDING_MODEL", "deepvk/USER2-base").strip()
 
-        # Порог косинусной близости, выше которого чанк считается заимствованным.
-        # ВНИМАНИЕ: у каждой модели своё распределение косинусов. Значение 0.80 —
-        # разумная стартовая точка для bge-m3; перекалибруйте на своих данных.
-        self.qdrant_score_threshold = float(os.getenv("QDRANT_SCORE_THRESHOLD", "0.80"))
+        # Порог косинусной близости USER2-base. Старый порог 0.90 от bge-m3 сюда не переносится.
+        self.qdrant_score_threshold = float(os.getenv("QDRANT_SCORE_THRESHOLD", "0.89"))
 
-        # Порог лексического косинуса гибридного поиска. Оба вектора L2-нормированы,
-        # поэтому скор лежит в [0..1]: 1.0 — дословная копия чанка, ~0.8 — лёгкая
-        # правка, <0.3 — несвязанные тексты. Калибруется через env.
-        self.lexical_score_threshold = float(os.getenv("LEXICAL_SCORE_THRESHOLD", "0.60"))
+        # Порог лексического косинуса по леммам. Оба вектора L2-нормированы.
+        self.lexical_score_threshold = float(os.getenv("LEXICAL_SCORE_THRESHOLD", "0.76"))
 
         # Порог Жаккара 3-грамм смысловых слов для тира «перефраз» каскада.
         self.paraphrase_threshold = float(
             os.getenv("PARAPHRASE_THRESHOLD", str(DEFAULT_PARAPHRASE_THRESHOLD))
         )
 
-        # Детектор ИИ — Fast-DetectGPT. Все пороги, окно и агрегация — из env
-        # (ai_scoring.load_ai_config). Поиск заимствований ниже остаётся на 500/50.
-        self.ai_config = load_ai_config()
-        self.ai_detect_d0 = self.ai_config.d0
-        self.ai_detect_scale = self.ai_config.scale
-        self.ai_detect_batch_size = self.ai_config.batch_size
-        if self.ai_config.debug_log:
-            print(format_startup_line(self.ai_config), flush=True)
+        self.encoder = SentenceTransformer(self.embedding_model_name, device=self.device)
+        self.text_splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
 
-        self.encoder = SentenceTransformer(
-            self.embedding_model_name, device=self.device
-        )
-        self.text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=500, chunk_overlap=50
-        )
-        self.ai_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=self.ai_config.chunk_size,
-            chunk_overlap=self.ai_config.chunk_overlap,
-        )
+        # Детектор ИИ — классификатор ModernBERT. AI_ENABLED=false не грузит модель.
+        self.ai_detector = None
+        if os.getenv("AI_ENABLED", "true").strip().lower() not in {"0", "false", "no"}:
+            from ai_detector import AiTextDetector
 
-        # Scoring-модель для детектора ИИ (любая открытая causal LM). rugpt3small —
-        # компактная и бесплатная; при желании заменяется на более сильную через env.
-        # AI_ENABLED=false не грузит модель: процент ИИ тогда всегда 0.
-        self.ai_tokenizer = None
-        self.ai_model = None
-        if self.ai_config.enabled:
-            model_name = self.ai_config.model
-            self.ai_tokenizer = AutoTokenizer.from_pretrained(model_name)
-            # У GPT-2-подобных моделей нет pad-токена, а батчинг требует паддинга.
-            # eos безопасен: padding-позиции всё равно исключаются маской внимания.
-            if self.ai_tokenizer.pad_token is None:
-                self.ai_tokenizer.pad_token = self.ai_tokenizer.eos_token
-            # Только правый паддинг: при левом реальные токены получают сдвинутые
-            # position_ids, и logits расходятся с по-чанковым вычислением
-            # (у rugpt3 в конфиге токенизатора задан именно левый).
-            self.ai_tokenizer.padding_side = "right"
-            self.ai_model = AutoModelForCausalLM.from_pretrained(model_name).to(self.device)
-            self.ai_model.eval()
+            self.ai_detector = AiTextDetector()
+            print(
+                f"AI detector: {self.ai_detector.spec.get('file')} "
+                f"threshold={self.ai_detector.threshold} scale={self.ai_detector.scale}",
+                flush=True,
+            )
+
+        # Справочная естественность лексики. Ошибка загрузки не останавливает поиск.
+        self.naturalness = None
+        if os.getenv("LEXICAL_NATURALNESS_ENABLED", "true").strip().lower() not in {"0", "false", "no"}:
+            try:
+                from naturalness import LexicalNaturalness
+
+                self.naturalness = LexicalNaturalness()
+                print("Lexical naturalness model loaded", flush=True)
+            except Exception as exc:
+                print(f"Lexical naturalness disabled: {exc}", flush=True)
 
         self.qdrant = QdrantClient(
             url=f"http://{qdrant_host}:{qdrant_port}", prefer_grpc=False, timeout=30.0
@@ -190,15 +171,9 @@ class AntiPlagiarismWorker:
             try:
                 existing = {c.name for c in self.qdrant.get_collections().collections}
                 if self.collection_name in existing:
-                    # Коллекция есть — проверяем совместимость схемы. Несовместимость
-                    # возможна в двух случаях: сменили EMBEDDING_MODEL (другая
-                    # размерность dense-вектора) или коллекция создана старой версией
-                    # без гибридного поиска (безымянный вектор, нет lexical). В обоих
-                    # случаях коллекцию нужно пересоздать (данные в ней будут удалены —
-                    # работы придётся переиндексировать заново).
-                    # Ошибка чтения схемы уходит в retry-цикл (внешний except),
-                    # а не трактуется как несовпадение: иначе транзиентный сбой
-                    # get_collection привёл бы к удалению живой коллекции.
+                    # Коллекция есть — проверяем совместимость схемы. Несовпадение
+                    # размера вектора или отсутствие lexical не приводит к удалению:
+                    # сервис останавливается, старая коллекция остаётся для отката.
                     current_size = None
                     info = self.qdrant.get_collection(self.collection_name)
                     dense_cfg = info.config.params.vectors
@@ -209,12 +184,11 @@ class AntiPlagiarismWorker:
                     has_lexical = self.LEXICAL_VECTOR in sparse_cfg
                     if current_size == vector_size and has_lexical:
                         return
-                    print(
-                        f"Qdrant collection schema mismatch "
-                        f"(dense: {current_size} -> {vector_size}, lexical: {has_lexical}); "
-                        f"recreating collection."
+                    raise RuntimeError(
+                        f"Коллекция Qdrant {self.collection_name!r} не подходит "
+                        f"(dense {current_size}, нужно {vector_size}, lexical={has_lexical}). "
+                        "Она не удаляется. Задайте новое имя QDRANT_COLLECTION и переиндексируйте работы."
                     )
-                    self.qdrant.delete_collection(self.collection_name)
 
                 self.qdrant.create_collection(
                     collection_name=self.collection_name,
@@ -226,6 +200,8 @@ class AntiPlagiarismWorker:
                     sparse_vectors_config={self.LEXICAL_VECTOR: SparseVectorParams()},
                 )
                 return
+            except RuntimeError:
+                raise
             except Exception as e:  # includes connection errors / Qdrant not ready yet
                 last_err = e
                 time.sleep(1)
@@ -274,114 +250,18 @@ class AntiPlagiarismWorker:
         лексического пересечения: 1.0 у дословной копии. Возвращает None, если
         в чанке не осталось значимых слов (тогда работает только dense-сигнал).
         """
-        tokens = [
-            t
-            for t in re.findall(r"[a-zа-яё0-9]+", text.lower())
-            if len(t) >= 2 and t not in _STOPWORDS
-        ]
-        if not tokens:
+        from lemmas import lemma_counts
+
+        counts = lemma_counts(text)
+        if not counts:
             return None
         weights: Dict[int, float] = {}
-        for token, tf in Counter(tokens).items():
+        for token, tf in counts.items():
             # Коллизии 32-битного хеша на объёме словаря одного чанка пренебрежимы.
             weights[_term_id(token)] = 1.0 + math.log(tf)
         norm = math.sqrt(sum(w * w for w in weights.values()))
         indices = sorted(weights)
         return SparseVector(indices=indices, values=[weights[i] / norm for i in indices])
-
-    def _log_ai(
-        self,
-        document_id: Optional[int],
-        filename: str,
-        windows_total: int,
-        pairs: List[tuple],
-        ai_percent: float,
-    ) -> None:
-        if not self.ai_config.debug_log:
-            return
-        stats = score_stats([score for _, score in pairs])
-
-        def fmt(value: Optional[float]) -> str:
-            return "n/a" if value is None else f"{value:.4f}"
-
-        print(
-            "AI debug: "
-            f"document_id={document_id} file={filename!r} model={self.ai_config.model} "
-            f"windows={windows_total} scored={len(pairs)} "
-            f"mean={fmt(stats['mean'])} median={fmt(stats['median'])} "
-            f"min={fmt(stats['min'])} max={fmt(stats['max'])} "
-            f"aggregation={self.ai_config.aggregation} ai_percent={ai_percent}",
-            flush=True,
-        )
-        if not self.ai_config.debug_chunks:
-            return
-        for chunk, score in pairs:
-            preview = " ".join(chunk.split())[:80]
-            print(f"AI debug chunk: D={score:.4f} {preview}", flush=True)
-
-    def _analyze_ai_chunks(self, texts: List[str]) -> List[Optional[float]]:
-        """
-        Детектор ИИ методом Fast-DetectGPT (Bao et al., 2024), аналитическая
-        sampling-free версия — без обучения, на той же открытой LM.
-
-        Идея: текст, сгенерированный ИИ, лежит в области высокой условной
-        вероятности модели. Считаем нормированную «кривизну условной вероятности»:
-
-            D = (Σ logp(x_i) − Σ μ_i) / sqrt(Σ σ²_i),
-
-        где на каждой позиции по распределению модели p(·):
-            μ_i  = Σ_v p(v)·logp(v)      — матожидание log-вероятности,
-            σ²_i = Σ_v p(v)·logp(v)² − μ² — её дисперсия.
-        Чем больше D, тем вероятнее машинная генерация.
-
-        Чанки прогоняются батчами (AI_DETECT_BATCH_SIZE) — один forward вместо
-        B последовательных. Паддинг справа до самого длинного чанка в батче;
-        padding-позиции исключены из статистики маской внимания, поэтому
-        результат совпадает с по-чанковым вычислением.
-
-        Возвращает список статистик D (float или None для слишком коротких
-        чанков) в порядке исходных текстов.
-        """
-        results: List[Optional[float]] = []
-        for start in range(0, len(texts), self.ai_detect_batch_size):
-            batch = texts[start : start + self.ai_detect_batch_size]
-            enc = self.ai_tokenizer(
-                batch,
-                return_tensors="pt",
-                max_length=self.ai_config.max_tokens,
-                truncation=True,
-                padding=True,
-            )
-            input_ids = enc["input_ids"].to(self.device)
-            attention_mask = enc["attention_mask"].to(self.device)
-            with torch.no_grad():
-                logits = self.ai_model(
-                    input_ids, attention_mask=attention_mask
-                ).logits[:, :-1, :]
-                log_probs = torch.log_softmax(logits, dim=-1)
-                probs = log_probs.exp()
-
-                # Матожидание и дисперсия log p по распределению модели на каждой позиции.
-                mu = (probs * log_probs).sum(dim=-1)                # E[logp]
-                second = (probs * log_probs.pow(2)).sum(dim=-1)     # E[logp²]
-                var = (second - mu.pow(2)).clamp(min=0.0)           # Var[logp] ≥ 0
-
-                actual = input_ids[:, 1:]                           # реально следующие токены
-                observed = log_probs.gather(2, actual.unsqueeze(-1)).squeeze(-1)
-
-                # Позиция учитывается, только если её целевой токен реальный
-                # (не padding); при правом паддинге префикс таких позиций
-                # всегда состоит из реальных токенов.
-                target_mask = attention_mask[:, 1:].to(log_probs.dtype)
-                for row in range(input_ids.shape[0]):
-                    mask = target_mask[row]
-                    if mask.sum().item() < 1:  # < 2 реальных токенов в чанке
-                        results.append(None)
-                        continue
-                    denom = torch.sqrt((var[row] * mask).sum()) + 1e-6
-                    d = (((observed[row] - mu[row]) * mask).sum() / denom).item()
-                    results.append(d)
-        return results
 
     def _build_comparison_filter(
         self,
@@ -483,33 +363,26 @@ class AntiPlagiarismWorker:
         norm_institution = (institution_id or "").strip() or None
         norm_user_id = (user_id or "").strip() or None
         actual_text = self.extract_real_text(text)
-        chunks = self.text_splitter.split_text(actual_text)
+        chunks = [chunk for chunk in self.text_splitter.split_text(actual_text) if not is_junk_chunk(chunk)]
         if not chunks:
             return {
                 "plagiarism_percent": 0.0,
                 "ai_percent": 0.0,
+                "lexical_naturalness": None,
                 "parsed_text": actual_text,
                 "semantic_matches": [],
             }
         if verbose:
             print(f"Analysis {filename[:20]}... (chunks: {len(chunks)})")
-        ai_windows = self.ai_splitter.split_text(actual_text) if self.ai_config.enabled else []
-        ai_texts = [
-            chunk
-            for chunk in ai_windows
-            if len(chunk.strip()) > self.ai_config.min_chunk_chars
-        ]
-        ai_pairs = []
-        if ai_texts and self.ai_model is not None:
-            for chunk, score in zip(ai_texts, self._analyze_ai_chunks(ai_texts)):
-                if score is not None:
-                    ai_pairs.append((chunk, score))
-        ai_stats = [score for _, score in ai_pairs]
-        ai_percent = ai_percent_from_scores(ai_stats, self.ai_config) if self.ai_config.enabled else 0.0
-        self._log_ai(document_id, filename, len(ai_windows), ai_pairs, ai_percent)
-        vectors = self.encoder.encode(
-            chunks, batch_size=16, show_progress_bar=False, normalize_embeddings=True
-        ).tolist()
+        ai_percent = self.ai_detector.percent(actual_text) if self.ai_detector is not None else 0.0
+        lexical_naturalness = None
+        if self.naturalness is not None:
+            try:
+                lexical_naturalness = self.naturalness.score(actual_text)
+            except Exception as exc:
+                print(f"Lexical naturalness failed: {exc}", flush=True)
+        query_vectors = self._embed(chunks, "search_query")
+        document_vectors = self._embed(chunks, "search_document")
         sparse_vectors = [self._lexical_sparse(chunk) for chunk in chunks]
         search_filter = self._build_comparison_filter(
             document_id,
@@ -533,12 +406,12 @@ class AntiPlagiarismWorker:
         # найденного чанка, чтобы атрибутировать совпадение к работе-источнику.
         requests = []
         request_map = []  # (индекс чанка, тип сигнала) для разбора батч-ответа
-        for i, vec in enumerate(vectors):
+        for i, vec in enumerate(query_vectors):
             requests.append(
                 QueryRequest(
                     query=vec,
                     using=self.DENSE_VECTOR,
-                    limit=1,
+                    limit=10,
                     score_threshold=self.qdrant_score_threshold,
                     with_payload=True,
                     filter=search_filter,
@@ -551,7 +424,7 @@ class AntiPlagiarismWorker:
                     QueryRequest(
                         query=sparse,
                         using=self.LEXICAL_VECTOR,
-                        limit=1,
+                        limit=10,
                         score_threshold=self.lexical_score_threshold,
                         with_payload=True,
                         filter=search_filter,
@@ -571,11 +444,12 @@ class AntiPlagiarismWorker:
                 )
             else:
                 raise
-        # Топ-совпадение каждого чанка по каждому сигналу.
+        # Из равных по оценке попаданий берём самую раннюю работу.
         chunk_hits: List[Dict[str, object]] = [{} for _ in chunks]
         for (chunk_idx, kind), qdrant_res in zip(request_map, batch_search_results):
-            if len(qdrant_res.points) > 0:
-                chunk_hits[chunk_idx][kind] = qdrant_res.points[0]
+            chosen = pick_earliest_hit(qdrant_res.points)
+            if chosen is not None:
+                chunk_hits[chunk_idx][kind] = chosen
         plagiarized_chunks = 0
         points_to_insert = []
         # Аггрегация совпадений по работам-источникам: dense ловит глубокий рерайт
@@ -583,11 +457,9 @@ class AntiPlagiarismWorker:
         # ИЗ КАКОЙ работы заимствовано.
         matches_by_source: Dict[str, dict] = {}
         for chunk_idx, (chunk_text, vector, sparse) in enumerate(
-            zip(chunks, vectors, sparse_vectors)
+            zip(chunks, document_vectors, sparse_vectors)
         ):
             hits = chunk_hits[chunk_idx]
-            if hits:
-                plagiarized_chunks += 1
             counted_sources = set()
             for kind, score_field in (
                 ("semantic", "max_score"),
@@ -597,6 +469,11 @@ class AntiPlagiarismWorker:
                 if top is None:
                     continue
                 payload = top.payload or {}
+                if kind == "lexical":
+                    matched_text = payload.get("text")
+                    matched_text = matched_text if isinstance(matched_text, str) else ""
+                    if shared_content_count(chunk_text, matched_text) < min_shared_lemmas():
+                        continue
                 src_key = str(
                     payload.get("document_id")
                     if payload.get("document_id") is not None
@@ -624,11 +501,13 @@ class AntiPlagiarismWorker:
                         agg["sample"] = chunk_text[:300]
                 # Сигнал «перефраз» для каскада: пересечение смысловых 3-грамм
                 # проверяемого чанка и текста найденного чанка-источника.
-                matched_text = payload.get("text")
-                if isinstance(matched_text, str) and matched_text:
-                    p_score = paraphrase_similarity(chunk_text, matched_text)
+                matched_body = payload.get("text")
+                if isinstance(matched_body, str) and matched_body:
+                    p_score = paraphrase_similarity(chunk_text, matched_body)
                     if p_score > agg["paraphrase_score"]:
                         agg["paraphrase_score"] = round(p_score, 4)
+            if counted_sources:
+                plagiarized_chunks += 1
             point_vector: Dict[str, object] = {self.DENSE_VECTOR: vector}
             if sparse is not None:
                 point_vector[self.LEXICAL_VECTOR] = sparse
@@ -664,8 +543,11 @@ class AntiPlagiarismWorker:
         plagiarism_percent = round((plagiarized_chunks / len(chunks)) * 100, 2)
         semantic_matches: List[dict] = sorted(
             matches_by_source.values(),
-            key=lambda m: (m["matched_chunks"], max(m["max_score"], m["max_lexical_score"])),
-            reverse=True,
+            key=lambda m: (
+                -m["matched_chunks"],
+                -max(m["max_score"], m["max_lexical_score"]),
+                int(m["document_id"] or 10**12),
+            ),
         )
         # Каскадная классификация источников (единственный источник истины):
         # exact → paraphrase → semantic, см. cascade.py.
@@ -681,7 +563,62 @@ class AntiPlagiarismWorker:
         return {
             "plagiarism_percent": plagiarism_percent,
             "ai_percent": ai_percent,
+            "lexical_naturalness": lexical_naturalness,
             "parsed_text": actual_text,
             "semantic_matches": semantic_matches,
             "by_type": by_type,
         }
+
+    def _embed(self, texts: List[str], prompt_name: str) -> List[list]:
+        kwargs = dict(batch_size=16, show_progress_bar=False, normalize_embeddings=True)
+        try:
+            encoded = self.encoder.encode(texts, prompt_name=prompt_name, **kwargs)
+        except TypeError:
+            encoded = self.encoder.encode(texts, **kwargs)
+        return encoded.tolist()
+
+    def index_text(
+        self,
+        text: str,
+        filename: str,
+        document_id: Optional[int] = None,
+        category: Optional[str] = None,
+        institution_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Dict:
+        """Только записать векторы работы. Поиск и детектор ИИ не запускаются."""
+        norm_category = normalize_category_slug(category or "uncategorized")
+        norm_institution = (institution_id or "").strip() or None
+        norm_user_id = (user_id or "").strip() or None
+        actual_text = self.extract_real_text(text)
+        chunks = [chunk for chunk in self.text_splitter.split_text(actual_text) if not is_junk_chunk(chunk)]
+        if not chunks or document_id is None:
+            return {"indexed_chunks": 0}
+        vectors = self._embed(chunks, "search_document")
+        sparse_vectors = [self._lexical_sparse(chunk) for chunk in chunks]
+        points = []
+        for chunk_text, vector, sparse in zip(chunks, vectors, sparse_vectors):
+            point_vector: Dict[str, object] = {self.DENSE_VECTOR: vector}
+            if sparse is not None:
+                point_vector[self.LEXICAL_VECTOR] = sparse
+            points.append(
+                PointStruct(
+                    id=str(uuid.uuid4()),
+                    vector=point_vector,
+                    payload={
+                        "document_id": document_id,
+                        "filename": filename,
+                        "text": chunk_text,
+                        "category": norm_category,
+                        "institution_id": norm_institution,
+                        "user_id": norm_user_id,
+                    },
+                )
+            )
+        self_condition = FieldCondition(key="document_id", match=MatchValue(value=document_id))
+        self.qdrant.delete(
+            collection_name=self.collection_name,
+            points_selector=FilterSelector(filter=Filter(must=[self_condition])),
+        )
+        self.qdrant.upsert(collection_name=self.collection_name, points=points)
+        return {"indexed_chunks": len(points)}

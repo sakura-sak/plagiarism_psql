@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 
 # Стоп-слова: служебные слова несут мало сигнала о заимствовании,
@@ -87,3 +88,77 @@ def classify_match(
     if paraphrase_score >= paraphrase_threshold:
         return PARAPHRASE
     return SEMANTIC
+
+
+# Разница оценок, внутри которой источники считаются одинаковыми.
+SCORE_TIE = 0.005
+
+
+def _document_id(point) -> int:
+    payload = getattr(point, "payload", None) or {}
+    raw = payload.get("document_id")
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 10**12
+
+
+_JUNK_META = re.compile(r"Adobe|Identity|Registry|Ordering|D:\d{8,}", re.IGNORECASE)
+
+
+def min_chunk_words() -> int:
+    raw = os.getenv("MIN_CHUNK_WORDS", "12").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 12
+
+
+def is_junk_chunk(text: str, min_words: int | None = None) -> bool:
+    """Короткий, числовой или служебный кусок PDF не участвует в поиске и в проценте."""
+    body = text or ""
+    if _JUNK_META.search(body):
+        return True
+    limit = min_chunk_words() if min_words is None else min_words
+    words = re.findall(r"[A-Za-zА-Яа-яЁё]{3,}", body)
+    letters = len(re.findall(r"[A-Za-zА-Яа-яЁё]", body))
+    if len(words) < limit:
+        return True
+    if letters / max(len(body), 1) < 0.6:
+        return True
+    return False
+
+
+def content_word_set(text: str) -> set[str]:
+    """Значимые слова. Если подключены леммы Natasha, сравнение идёт по начальной форме."""
+    try:
+        from lemmas import lemma_set
+
+        return lemma_set(text)
+    except Exception:
+        return {
+            token
+            for token in re.findall(r"[a-zа-яё]{3,}", (text or "").lower())
+            if token not in STOPWORDS
+        }
+
+
+def shared_content_count(left: str, right: str) -> int:
+    return len(content_word_set(left) & content_word_set(right))
+
+
+def min_shared_lemmas() -> int:
+    raw = os.getenv("MIN_SHARED_LEMMAS", "8").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 8
+
+
+def pick_earliest_hit(points):
+    """Из равных по оценке попаданий берёт самую раннюю работу (меньший document_id)."""
+    if not points:
+        return None
+    best = max(float(getattr(point, "score", 0.0) or 0.0) for point in points)
+    tied = [point for point in points if float(getattr(point, "score", 0.0) or 0.0) >= best - SCORE_TIE]
+    return min(tied, key=_document_id)

@@ -54,8 +54,13 @@ class SemanticMatch(BaseModel):
 class AnalyzeResponse(BaseModel):
     plagiarism_percent: float
     ai_percent: float
+    lexical_naturalness: Optional[float] = None
     semantic_matches: list[SemanticMatch] = []
     by_type: dict[str, int] = {}
+
+
+class IndexResponse(BaseModel):
+    indexed_chunks: int
 
 
 class JobSubmitResponse(BaseModel):
@@ -95,6 +100,7 @@ def _to_analyze_response(result: dict[str, Any]) -> AnalyzeResponse:
     return AnalyzeResponse(
         plagiarism_percent=float(result.get("plagiarism_percent", 0.0)),
         ai_percent=float(result.get("ai_percent", 0.0)),
+        lexical_naturalness=result.get("lexical_naturalness"),
         semantic_matches=[SemanticMatch(**m) for m in result.get("semantic_matches", [])],
         by_type=result.get("by_type", {}),
     )
@@ -106,7 +112,7 @@ async def _init_worker() -> None:
     try:
         qdrant_host = os.getenv("QDRANT_HOST", "localhost")
         qdrant_port = int(os.getenv("QDRANT_PORT", "6333"))
-        qdrant_collection = os.getenv("QDRANT_COLLECTION", "university_docs")
+        qdrant_collection = os.getenv("QDRANT_COLLECTION", "university_docs_user2")
         logging.info("Loading ML models (first start may take several minutes on CPU)...")
         _worker = await run_in_threadpool(
             lambda: AntiPlagiarismWorker(
@@ -160,6 +166,29 @@ async def health():
     if _worker_error:
         return {"ok": False, "ready": False, "error": _worker_error}
     return {"ok": True, "ready": False, "loading": _worker_loading}
+
+
+@app.post("/v1/index", response_model=IndexResponse)
+async def index_document(body: AnalyzeRequest, x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")):
+    """Записать векторы уже проверенной работы в новую коллекцию. Отчёт не меняется."""
+    _verify_api_key(x_api_key)
+    worker = _require_worker()
+    if body.document_id is None:
+        raise HTTPException(status_code=400, detail="document_id is required")
+    try:
+        result = await run_in_threadpool(
+            lambda: worker.index_text(
+                body.content,
+                body.filename,
+                body.document_id,
+                category=body.category,
+                institution_id=body.university_id,
+                user_id=body.user_id,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return IndexResponse(indexed_chunks=int(result.get("indexed_chunks", 0)))
 
 
 @app.post("/v1/analyze", response_model=AnalyzeResponse)

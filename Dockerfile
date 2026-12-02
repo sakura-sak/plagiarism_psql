@@ -18,7 +18,7 @@ ENV PYTHONUNBUFFERED=1 \
     HF_HUB_ENABLE_HF_TRANSFER=1 \
     QDRANT_HOST=qdrant \
     QDRANT_PORT=6333 \
-    QDRANT_COLLECTION=university_docs
+    QDRANT_COLLECTION=university_docs_user2
 
 # Layer 1 — Python deps (invalidates only when requirements.txt changes)
 COPY requirements.txt ./
@@ -26,10 +26,12 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -r requirements.txt
 
 # Layer 2 — HuggingFace models baked into image
-ARG EMBEDDING_MODEL=BAAI/bge-m3
-ARG AI_MODEL=sberbank-ai/rugpt3small_based_on_gpt2
+ARG EMBEDDING_MODEL=deepvk/USER2-base
+ARG AI_DETECTOR_MODEL=toiletsandpaper/russian-ai-text-detector-modernbert
+ARG LEXICAL_MODEL=deepvk/RuModernBERT-base
 ENV EMBEDDING_MODEL=${EMBEDDING_MODEL} \
-    AI_MODEL=${AI_MODEL}
+    AI_DETECTOR_MODEL=${AI_DETECTOR_MODEL} \
+    LEXICAL_MODEL=${LEXICAL_MODEL}
 
 COPY preload_models.py ./
 # Cache mounts: if build is interrupted, next build resumes downloads instead of starting over.
@@ -44,7 +46,7 @@ RUN --mount=type=cache,id=analysis-hf,target=/cache/hf \
  && cp -a /cache/st/. /opt/models/sentence-transformers/
 
 # Layer 3 — application code (changes often; cheap rebuild)
-COPY api_server.py worker.py cascade.py ai_scoring.py university_queues.py job_store.py comparison_scope.py ./
+COPY api_server.py worker.py cascade.py ai_scoring.py ai_detector.py lemmas.py naturalness.py university_queues.py job_store.py comparison_scope.py ./
 
 EXPOSE 8765
 

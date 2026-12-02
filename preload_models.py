@@ -1,19 +1,24 @@
-"""Pre-download HuggingFace models at image build time (cached Docker layer)."""
+"""Скачивает модели при сборке образа, чтобы контейнер стартовал без сети."""
 import os
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
+from huggingface_hub import snapshot_download
 from sentence_transformers import SentenceTransformer
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForMaskedLM, AutoTokenizer
 
-ENCODER = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
-LM = os.getenv("AI_MODEL", "sberbank-ai/rugpt3small_based_on_gpt2")
+ENCODER = os.getenv("EMBEDDING_MODEL", "deepvk/USER2-base")
+DETECTOR = os.getenv("AI_DETECTOR_MODEL", "toiletsandpaper/russian-ai-text-detector-modernbert")
+LEXICAL = os.getenv("LEXICAL_MODEL", "deepvk/RuModernBERT-base")
 
 print(f"Downloading encoder: {ENCODER}")
 SentenceTransformer(ENCODER, device="cpu")
 
-print(f"Downloading LM: {LM}")
-AutoTokenizer.from_pretrained(LM)
-AutoModelForCausalLM.from_pretrained(LM)
+print(f"Downloading AI detector: {DETECTOR}")
+snapshot_download(DETECTOR, allow_patterns=["inference.json", "model.onnx", "tokenizer.json", "model.onnx.data"])
+
+print(f"Downloading lexical model: {LEXICAL}")
+AutoTokenizer.from_pretrained(LEXICAL)
+AutoModelForMaskedLM.from_pretrained(LEXICAL)
 
 print("Model preload complete.")
